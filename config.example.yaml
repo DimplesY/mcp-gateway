@@ -1,0 +1,151 @@
+# MCP Gateway 配置示例
+# 复制为 config.yaml 后按需修改：cp config.example.yaml config.yaml
+#
+# 环境变量展开只识别下面两种写法，其余 $ 字符原样保留（不会像 shell 那样展开 $word / $1）：
+#   ${NAME}            读取环境变量 NAME，未设置时展开为空并给出启动告警
+#   ${NAME:-default}   未设置或为空时使用 default
+#
+# 配置文件中的未知字段会直接报错（不会静默忽略），拼写错误能在启动时暴露。
+
+server:
+  name: mcp-gateway
+  version: dev
+  # HTTP 监听地址；生产环境建议只绑定回环地址，再由反向代理对外暴露
+  listen: "127.0.0.1:8080"
+
+  # Streamable HTTP 接入端点（推荐，Claude Code / Cursor / T3 Code 均可使用）
+  streamable_path: /mcp
+
+  # 旧版 HTTP+SSE 接入端点（兼容老客户端）
+  enable_sse: true
+  sse_path: /sse
+  message_path: /message
+  # SSE 会把这个 base URL 回传给客户端用于 POST message；
+  # 留空时按 listen 自动推导为 http://127.0.0.1:8080，部署在反向代理后请显式填写。
+  # 不能带 query 或 fragment（mcp-go 会静默忽略带 query 的 base URL）。
+  public_base_url: ""
+
+  # true = 不维护 MCP 会话状态（便于多实例水平扩容，但会失去 SSE 断线续传等能力）
+  stateless: false
+
+  # DNS rebinding 防护：留空时 mcp-go 只会拒绝「回环连接 + 非回环 Host」的请求。
+  # 只要监听在非回环地址上，就必须显式列出对外 Host，否则等于没有防护，例如：
+  # allowed_hosts: ["mcp.example.com"]
+  allowed_hosts: []
+  # 仅在受控网络内、且已由上层网关做鉴权时才建议关闭
+  disable_localhost_protection: false
+
+  # tools/list 聚合结果缓存时间；0 表示每次 tools/list 都实时拉取所有下游
+  tools_cache_ttl: 0s
+  # 两次全量聚合之间的最小间隔，防止未鉴权客户端用随机工具名放大下游请求。
+  # 缺省 1s；显式写 0s 表示关闭该保护（仅建议在嵌入 / 测试场景使用）
+  tools_min_refresh_interval: 1s
+  # 空闲 MCP 会话清理时间，防止客户端异常断开后内存泄漏。缺省 30m，显式 0 表示不清理
+  session_idle_ttl: 30m
+  # 单个工具结果的大小上限，超出部分会被替换为错误结果。缺省 8 MiB，显式 0 表示不限制
+  max_tool_result_bytes: 8388608
+  # 同时在途的 tools/call 上限（全局）；0 表示不限制
+  max_concurrent_calls: 0
+
+  # 跨域白名单；留空表示不开放跨域（mcp-go SSE 默认的 Access-Control-Allow-Origin: * 会被移除）
+  cors_allowed_origins: []
+
+  # true 时 /healthz 会返回各下游的名称、版本与最近错误；默认只返回聚合状态
+  health_detail: false
+
+log:
+  level: info                  # debug | info | warn | error
+  format: json                 # json | text
+  upstream_stderr_level: warn  # stdio 下游 stderr 的日志级别
+
+timeouts:
+  connect: 10s         # 单个下游启动 + initialize 握手超时
+  list: 5s             # tools/list 聚合时单个下游超时（超时仅跳过该下游）
+  call: 30s            # tools/call 转发默认超时（可被单个下游覆盖）
+  shutdown: 10s        # 收到退出信号后 HTTP 端点的优雅关闭窗口
+  upstream_close: 10s  # 关闭所有下游连接（含回收子进程）的总预算
+  drain_grace: 5s      # 关闭时在途请求的排空时间，超过后主动结束长驻 GET/SSE 流；0 = 等到 shutdown 预算耗尽
+  reconnect: 30s       # 后台重连失败下游的轮询间隔；缺省 30s，显式 0 关闭自动重连
+  call_queue: 5s       # 等待并发槽位的排队超时；缺省 5s，显式 0 表示一直等到请求结束
+
+upstreams:
+  # ---------- stdio：本地子进程 ----------
+  - name: postgres
+    type: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-postgres"
+      - "postgresql://localhost:5432/mydb"
+    env:
+      PGPASSWORD: ${PGPASSWORD:-postgres}
+    call_timeout: 30s
+    # 限制同时发往该下游的调用数，避免慢下游占满全局槽位；0 表示不限制
+    max_concurrent_calls: 0
+    # 默认继承网关环境变量；设为 false 时子进程只拿到上面 env 里声明的变量
+    # （外加 PATH / HOME，否则 npx 之类无法启动），避免把网关自身的凭据泄露给子进程
+    inherit_env: true
+
+  - name: filesystem
+    type: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-filesystem"
+      - /tmp
+    env: {}
+
+  # ---------- http：远程 Streamable HTTP ----------
+  - name: github
+    type: http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: "Bearer ${GITHUB_TOKEN}"
+      X-MCP-Client: mcp-gateway
+
+  # ---------- sse：远程旧版 HTTP+SSE（可选） ----------
+  - name: legacy
+    type: sse
+    url: http://127.0.0.1:9000/sse
+    enabled: false
+
+security:
+  # 是否记录每次 tools/call 的耗时审计日志
+  audit_log: true
+
+  # true 时，配置里引用但未设置的环境变量会直接导致启动失败
+  require_env: false
+
+  # 除逐字段匹配外，是否对所有字符串值做「两两双向拼接」匹配（拦截 {"a":"DROP","b":"TABLE"}）。
+  # 默认关闭：拼接匹配会带来明显误杀，例如 {"path":"/tmp/drop","content":"table tennis"}。
+  # 拼接与键名 / JSON 顺序无关，因此无法通过调整键名绕过
+  match_joined_values: false
+
+  # 正则黑名单：tools/call 的工具名、参数与 _meta 命中任意一条即被拦截，不会转发给下游。
+  # 匹配对象包括：原始 JSON 文本、解码后的每个字符串叶子与键名、叶子本身又是 JSON 时的
+  # 递归再解码（最多 2 层，拦截双重编码），以及（可选）所有值拼接后的文本。
+  # 解码后匹配是必须的：`{"sql":"DROP\u0020TABLE users"}` 原文匹配不到，但下游解码后就是 DROP TABLE。
+  blocked_patterns:
+    - name: drop-table
+      pattern: '(?i)\bdrop\s+table\b'
+      description: 禁止删除数据表
+
+    - name: truncate-table
+      pattern: '(?i)\btruncate\s+table\b'
+      description: 禁止清空数据表
+
+    - name: rm-rf
+      pattern: '(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r'
+      description: 禁止递归强制删除文件
+
+    - name: delete-without-where
+      pattern: '(?i)\bdelete\s+from\s+[^\s;]+(\s*;|\s*$)'
+      description: 禁止不带 WHERE 条件的整表删除
+
+    - name: shell-pipe-to-sh
+      pattern: '(?i)(curl|wget)[^\n|]*\|\s*(sudo\s+)?(ba|z|)sh\b'
+      description: 禁止下载脚本后直接执行
+
+    - name: fork-bomb
+      pattern: ':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'
+      description: 禁止 fork 炸弹
